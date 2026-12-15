@@ -1,9 +1,9 @@
 # Task Sync Automation — Backend (Step 1: Project setup)
 
 NestJS backend that keeps Trello, Google Sheets and Slack in step.
-This is the **Step 1 starter**: project structure, database schema, local services (PostgreSQL, Redis, n8n) and a health check.
+This is the **Step 1 starter**: project structure, database schema, local services (MongoDB, n8n) and a health check.
 
-When Step 1 is done, `http://localhost:3000/health` shows all three services as `up`.
+When Step 1 is done, `http://localhost:3000/health` shows both services as `up`.
 
 ---
 
@@ -69,14 +69,14 @@ npm install
 # 2. Create your env file and fill in the Trello and Slack values from Part B
 cp .env.example .env
 
-# 3. Start PostgreSQL, Redis and n8n
+# 3. Start MongoDB and n8n
 docker compose up -d
 
-# 4. Create the database tables
-npx prisma migrate dev --name init
-
-# 5. Start the API (auto-reloads on save)
+# 4. Start the API (auto-reloads on save; creates the collections and indexes)
 npm run start:dev
+
+# 5. In a second terminal: save the project and team from config/project.json, import the cards
+npm run setup:project
 ```
 
 Open `http://localhost:3000/health`. You should see:
@@ -86,7 +86,6 @@ Open `http://localhost:3000/health`. You should see:
   "status": "ok",
   "checks": {
     "database": { "status": "up" },
-    "redis": { "status": "up" },
     "n8n": { "status": "up" }
   },
   "time": "..."
@@ -102,8 +101,8 @@ Then open n8n at `http://localhost:5678`, create the owner account, and add thre
 Useful extra commands:
 
 ```bash
-npm run prisma:studio        # browse the database in the browser
-npm run start:worker:dev     # start the worker process (no jobs until Step 2)
+# Browse the database: open this address in MongoDB Compass
+#   mongodb://localhost:27018/tasksync?directConnection=true
 docker compose logs -f n8n   # see n8n logs
 docker compose down          # stop the services (data is kept)
 ```
@@ -117,7 +116,6 @@ docker compose down          # stop the services (data is kept)
 - [ ] Google Sheet has the 5 tabs with headers
 - [ ] Slack app installed and invited to `#proj-test`
 - [ ] `.env` filled with Trello and Slack values
-- [ ] `npx prisma migrate dev` created the tables
 - [ ] `GET /health` returns `"status": "ok"`
 - [ ] n8n opens and has Trello, Google Sheets and Slack credentials
 
@@ -127,19 +125,14 @@ docker compose down          # stop the services (data is kept)
 
 ```text
 task-sync-backend/
-├── prisma/schema.prisma      # all 7 tables from the technical doc
 ├── src/
 │   ├── main.ts               # API process
-│   ├── worker.ts             # queue worker process (jobs from Step 2)
 │   ├── app.module.ts
-│   ├── worker.module.ts
 │   ├── config/               # env validation (app refuses to start if a value is missing)
-│   ├── prisma/               # PrismaService
-│   ├── redis/                # Redis client
-│   └── modules/health/       # GET /health
-├── docker/postgres/init.sql  # creates the separate n8n database
-├── docker-compose.yml        # PostgreSQL, Redis, n8n for local development
-├── Dockerfile                # production image (API + worker)
+│   ├── database/             # MongoDB schemas (7 collections) and DatabaseService
+│   └── modules/              # health, tasks, webhooks, sheets, outbox, trello, internal
+├── docker-compose.yml        # MongoDB and n8n for local development
+├── Dockerfile                # production image
 └── .env.example
 ```
 
@@ -147,7 +140,7 @@ task-sync-backend/
 
 | Problem | Fix |
 | --- | --- |
-| `database: down` | Is Docker running? Run `docker compose ps`. Check `DATABASE_URL` matches the compose file. |
+| `database: down` | Is Docker running? Run `docker compose ps`. Check `MONGODB_URI` matches the compose file. |
 | `n8n: down` | n8n takes ~30 s on first start. Check `docker compose logs n8n`. |
-| Port 5432 already in use | Another PostgreSQL is running. Stop it, or change the port in `docker-compose.yml` and `DATABASE_URL`. |
+| "MongoDB is running standalone" | The app needs transactions, so MongoDB must be a replica set. Use the one in `docker-compose.yml` (port 27018) or MongoDB Atlas. |
 | App exits with "Config validation error" | A required value in `.env` is missing or wrong; the message names it. |

@@ -1,37 +1,33 @@
 # Local development stack.
 # Run the NestJS API on your machine with `npm run start:dev`;
-# this file runs the services it needs: PostgreSQL, Redis and n8n.
+# this file runs the services it needs: MongoDB and n8n.
 
 services:
-  postgres:
-    image: postgres:16
+  mongo:
+    image: mongo:8.0
     restart: unless-stopped
-    environment:
-      POSTGRES_USER: tasksync
-      POSTGRES_PASSWORD: tasksync_dev_password
-      POSTGRES_DB: tasksync
+    # The API uses transactions, which MongoDB only supports on a replica set (one member is enough).
+    command: ["--replSet", "rs0", "--bind_ip_all"]
     ports:
-      - "5432:5432"
+      # 27018 on your machine, so it does not clash with a MongoDB installed on Windows (27017).
+      - "127.0.0.1:27018:27017"
     volumes:
-      - pgdata:/var/lib/postgresql/data
-      - ./docker/postgres/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+      - mongodata:/data/db
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U tasksync"]
+      # Also creates the replica set on the first start.
+      test:
+        - CMD
+        - mongosh
+        - --quiet
+        - --eval
+        - "try { rs.status() } catch (e) { rs.initiate({ _id: 'rs0', members: [{ _id: 0, host: 'localhost:27017' }] }) } if (!db.hello().isWritablePrimary) quit(1)"
       interval: 5s
-      retries: 10
-
-  # redis:
-  #   image: redis:7
-  #   restart: unless-stopped
-  #   ports:
-  #     - "6379:6379"
-  #   healthcheck:
-  #     test: ["CMD", "redis-cli", "ping"]
-  #     interval: 5s
-  #     retries: 10
+      timeout: 10s
+      retries: 12
 
   n8n:
     # Pin an exact version before going to production, e.g. docker.n8n.io/n8nio/n8n:<version>
+    # n8n keeps its own data in SQLite inside the n8ndata volume (it does not support MongoDB).
     image: docker.n8n.io/n8nio/n8n
     restart: unless-stopped
     ports:
@@ -39,12 +35,6 @@ services:
     environment:
       NODE_FUNCTION_ALLOW_BUILTIN: crypto
       N8N_RUNNERS_ENABLED: "true"
-      DB_TYPE: postgresdb
-      DB_POSTGRESDB_HOST: postgres
-      DB_POSTGRESDB_PORT: 5432
-      DB_POSTGRESDB_DATABASE: n8n
-      DB_POSTGRESDB_USER: tasksync
-      DB_POSTGRESDB_PASSWORD: tasksync_dev_password
       N8N_ENCRYPTION_KEY: ${N8N_ENCRYPTION_KEY:-change-me-to-a-long-random-string}
       GENERIC_TIMEZONE: Asia/Kolkata
       TZ: Asia/Kolkata
@@ -52,14 +42,11 @@ services:
       # set this to your ngrok URL, e.g. https://abcd-1234.ngrok-free.app/
       WEBHOOK_URL: ${N8N_WEBHOOK_URL:-http://localhost:5678/}
 
-    extra_hosts: 
-      - "host.docker.internal:host-gateway"   
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     volumes:
       - n8ndata:/home/node/.n8n
-    depends_on:
-      postgres:
-        condition: service_healthy
 
 volumes:
-  pgdata:
+  mongodata:
   n8ndata:
