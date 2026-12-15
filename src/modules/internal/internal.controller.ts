@@ -1,6 +1,6 @@
 import { BadRequestException, Body, Controller, Get, NotFoundException, Param, ParseUUIDPipe, Patch, Post, UseGuards } from '@nestjs/common';
 import { InternalApiKeyGuard } from '../../common/guards/internal-api-key.guard';
-import { PrismaService } from '../../prisma/prisma.service';
+import { DatabaseService } from '../../database/database.service';
 import { FlushResult, OutboxService } from '../outbox/outbox.service';
 import { TasksService } from '../tasks/tasks.service';
 import { TrelloClient } from '../trello/trello.client';
@@ -10,7 +10,7 @@ import { TrelloClient } from '../trello/trello.client';
 @UseGuards(InternalApiKeyGuard)
 export class InternalController {
   constructor(
-    private readonly prisma: PrismaService,
+    private readonly db: DatabaseService,
     private readonly outbox: OutboxService,
     private readonly tasks: TasksService,
     private readonly trello: TrelloClient,
@@ -19,7 +19,7 @@ export class InternalController {
   /** Import every open card of the project's board. Safe to run again: known cards are skipped. */
   @Post('projects/:id/import')
   async importProject(@Param('id', new ParseUUIDPipe()) id: string): Promise<{ imported: number; skipped: number }> {
-    const project = await this.prisma.project.findUnique({ where: { id } });
+    const project = await this.db.projects.findById(id).lean();
     if (!project) throw new NotFoundException('Project not found');
 
     const cards = await this.trello.getBoardCards(project.trelloBoardId);
@@ -27,7 +27,7 @@ export class InternalController {
     let skipped = 0;
     for (const c of cards.sort((a, b) => a.idShort - b.idShort)) {
       const result = await this.tasks.applyChange({
-        projectId: project.id,
+        projectId: project._id,
         trelloCardId: c.id,
         source: 'SYSTEM',
         externalId: `import:${c.id}`,
@@ -57,7 +57,7 @@ export class InternalController {
     @Param('id', new ParseUUIDPipe()) id: string,
     @Body() body: { slackThreadTs?: unknown; sheetRow?: unknown },
   ): Promise<{ ok: true; slackThreadTs: string | null; sheetRow: number | null }> {
-    const task = await this.prisma.task.findUnique({ where: { id } });
+    const task = await this.db.tasks.findById(id).lean();
     if (!task) throw new NotFoundException('Task not found');
 
     const raw = body?.slackThreadTs;
@@ -67,13 +67,10 @@ export class InternalController {
     }
     const row = Number.isInteger(body?.sheetRow) && (body.sheetRow as number) > 1 ? (body.sheetRow as number) : undefined;
 
-    const updated = await this.prisma.task.update({
-      where: { id },
-      data: {
-        ...(ts && !task.slackThreadTs ? { slackThreadTs: ts } : {}), // never replace the first thread
-        ...(row ? { sheetRow: row } : {}),
-      },
-    });
+    // Never replace the first thread.
+    if (ts) await this.db.tasks.updateOne({ _id: id, slackThreadTs: null }, { $set: { slackThreadTs: ts } });
+    if (row) await this.db.tasks.updateOne({ _id: id }, { $set: { sheetRow: row } });
+    const updated = await this.db.tasks.findById(id).orFail().lean();
     return { ok: true, slackThreadTs: updated.slackThreadTs, sheetRow: updated.sheetRow };
   }
 
@@ -89,8 +86,7 @@ export class InternalController {
   }
 
   @Get('outbox/status')
-  async status(): Promise<Record<string, number>> {
-    const groups = await this.prisma.outboxEvent.groupBy({ by: ['status'], _count: { _all: true } });
-    return Object.fromEntries(groups.map((g: { status: string; _count: { _all: number } }) => [g.status, g._count._all]));
+  status(): Promise<Record<string, number>> {
+    return this.db.outboxCounts();
   }
 }

@@ -1,7 +1,7 @@
 import { Injectable, Logger } from "@nestjs/common";
 import { ConfigService } from "@nestjs/config";
 import { createHmac, timingSafeEqual } from "crypto";
-import { PrismaService } from "../../prisma/prisma.service";
+import { DatabaseService } from "../../database/database.service";
 import { OutboxService } from "../outbox/outbox.service";
 import {
   CardSnapshot,
@@ -49,7 +49,7 @@ export class TrelloWebhookService {
 
   constructor(
     private readonly config: ConfigService,
-    private readonly prisma: PrismaService,
+    private readonly db: DatabaseService,
     private readonly tasks: TasksService,
     private readonly trello: TrelloClient,
     private readonly outbox: OutboxService,
@@ -82,9 +82,9 @@ export class TrelloWebhookService {
     if (!action || !cardId || !boardId)
       return { outcome: "ignored", reason: "not a card action" };
 
-    const project = await this.prisma.project.findUnique({
-      where: { trelloBoardId: boardId },
-    });
+    const project = await this.db.projects
+      .findOne({ trelloBoardId: boardId })
+      .lean();
     if (!project || !project.active)
       return {
         outcome: "ignored",
@@ -97,10 +97,7 @@ export class TrelloWebhookService {
 
     // New card for us? Fetch its current details so the task can be created.
     let card: CardSnapshot | undefined;
-    const known = await this.prisma.task.findUnique({
-      where: { trelloCardId: cardId },
-      select: { id: true },
-    });
+    const known = await this.db.tasks.exists({ trelloCardId: cardId });
     if (!known) {
       const c = await this.trello.getCard(cardId);
       card = {
@@ -116,7 +113,7 @@ export class TrelloWebhookService {
     }
 
     const result = await this.tasks.applyChange({
-      projectId: project.id,
+      projectId: project._id,
       trelloCardId: cardId,
       source: "TRELLO",
       externalId: action.id,

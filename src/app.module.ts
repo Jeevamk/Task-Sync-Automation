@@ -1,7 +1,7 @@
 import { Module } from "@nestjs/common";
 import { ConfigModule } from "@nestjs/config";
 import { envValidationSchema } from "./config/env.validation";
-import { PrismaModule } from "./prisma/prisma.module";
+import { DatabaseModule } from "./database/database.module";
 import { HealthModule } from "./modules/health/health.module";
 import { OutboxModule } from "./modules/outbox/outbox.module";
 import { TrelloModule } from "./modules/trello/trello.module";
@@ -17,7 +17,7 @@ import { SheetsModule } from "./modules/sheets/sheets.module";
       validationSchema: envValidationSchema,
       validationOptions: { abortEarly: false },
     }),
-    PrismaModule,
+    DatabaseModule,
     HealthModule,
     OutboxModule,
     TrelloModule,

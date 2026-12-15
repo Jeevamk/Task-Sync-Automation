@@ -1,11 +1,9 @@
 import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { Prisma } from '@prisma/client';
 import { createHmac, randomUUID } from 'crypto';
-import { PrismaService } from '../../prisma/prisma.service';
+import { ClientSession } from 'mongoose';
+import { DatabaseService } from '../../database/database.service';
 import { runInBackground } from '../../common/background';
-
-type Tx = Prisma.TransactionClient;
 
 const MAX_ATTEMPTS = 8;
 const CLAIM_LEASE_MS = 60_000;
@@ -29,7 +27,7 @@ export class OutboxService implements OnModuleInit, OnModuleDestroy {
   private flushAgain = false;
 
   constructor(
-    private readonly prisma: PrismaService,
+    private readonly db: DatabaseService,
     private readonly config: ConfigService,
   ) {}
 
@@ -47,11 +45,11 @@ export class OutboxService implements OnModuleInit, OnModuleDestroy {
   }
 
   /** Save an event inside the caller's transaction. */
-  async enqueue(tx: Tx, type: string, payload: Record<string, unknown>): Promise<string> {
+  async enqueue(session: ClientSession, type: string, payload: Record<string, unknown>): Promise<string> {
     const id = randomUUID();
-    await tx.outboxEvent.create({
-      data: { id, type, payload: { eventId: id, type, ...payload } as Prisma.InputJsonValue },
-    });
+    // Through JSON: drops undefined values, which MongoDB would store as null.
+    const json = JSON.parse(JSON.stringify({ eventId: id, type, ...payload })) as Record<string, unknown>;
+    await this.db.outboxEvents.create([{ _id: id, type, payload: json }], { session });
     return id;
   }
 
@@ -69,52 +67,59 @@ export class OutboxService implements OnModuleInit, OnModuleDestroy {
     }
     this.flushing = true;
     try {
-      const due = await this.prisma.outboxEvent.findMany({
-        where: { status: 'PENDING', nextAttemptAt: { lte: new Date() } },
-        orderBy: { createdAt: 'asc' },
-        take: limit,
-      });
+      const due = await this.db.outboxEvents
+        .find({ status: 'PENDING', nextAttemptAt: { $lte: new Date() } })
+        .sort({ createdAt: 1 })
+        .limit(limit)
+        .lean();
 
       for (const event of due) {
         // Claim the row so another server instance does not send it at the same time.
-        const claimed = await this.prisma.outboxEvent.updateMany({
-          where: { id: event.id, status: 'PENDING', attempts: event.attempts },
-          data: { attempts: { increment: 1 }, nextAttemptAt: new Date(Date.now() + CLAIM_LEASE_MS) },
-        });
-        if (claimed.count === 0) continue;
+        const claimed = await this.db.outboxEvents.updateOne(
+          { _id: event._id, status: 'PENDING', attempts: event.attempts },
+          { $inc: { attempts: 1 }, $set: { nextAttemptAt: new Date(Date.now() + CLAIM_LEASE_MS) } },
+        );
+        if (claimed.modifiedCount === 0) continue;
 
         const attempt = event.attempts + 1;
         try {
-          await this.send(await this.withLatestThread(event.payload as Record<string, unknown>));
-          await this.prisma.outboxEvent.update({
-            where: { id: event.id },
-            data: { status: 'SENT', sentAt: new Date(), lastError: null },
-          });
+          await this.send(await this.withLatestThread(event.payload));
+          await this.db.outboxEvents.updateOne(
+            { _id: event._id },
+            { $set: { status: 'SENT', sentAt: new Date(), lastError: null } },
+          );
           result.sent++;
         } catch (err) {
           const message = err instanceof Error ? err.message : String(err);
           if (attempt >= MAX_ATTEMPTS) {
-            await this.prisma.$transaction([
-              this.prisma.outboxEvent.update({ where: { id: event.id }, data: { status: 'FAILED', lastError: message } }),
-              this.prisma.syncError.create({
-                data: {
-                  step: 'n8n.deliver',
-                  error: message,
-                  payload: event.payload as Prisma.InputJsonValue,
-                  projectId: (event.payload as { project?: { id?: string } }).project?.id ?? null,
-                  taskId: (event.payload as { task?: { id?: string } }).task?.id ?? null,
-                },
-              }),
-            ]);
-            this.logger.error(`Event ${event.id} (${event.type}) failed permanently: ${message}`);
+            await this.db.transaction(async (session) => {
+              await this.db.outboxEvents.updateOne(
+                { _id: event._id },
+                { $set: { status: 'FAILED', lastError: message } },
+                { session },
+              );
+              await this.db.syncErrors.create(
+                [
+                  {
+                    step: 'n8n.deliver',
+                    error: message,
+                    payload: event.payload,
+                    projectId: (event.payload as { project?: { id?: string } }).project?.id ?? null,
+                    taskId: (event.payload as { task?: { id?: string } }).task?.id ?? null,
+                  },
+                ],
+                { session },
+              );
+            });
+            this.logger.error(`Event ${event._id} (${event.type}) failed permanently: ${message}`);
             result.failed++;
           } else {
             const delay = Math.min(5_000 * 2 ** (attempt - 1), 30 * 60_000);
-            await this.prisma.outboxEvent.update({
-              where: { id: event.id },
-              data: { lastError: message, nextAttemptAt: new Date(Date.now() + delay) },
-            });
-            this.logger.warn(`Event ${event.id} attempt ${attempt} failed, retry in ${delay / 1000}s: ${message}`);
+            await this.db.outboxEvents.updateOne(
+              { _id: event._id },
+              { $set: { lastError: message, nextAttemptAt: new Date(Date.now() + delay) } },
+            );
+            this.logger.warn(`Event ${event._id} attempt ${attempt} failed, retry in ${delay / 1000}s: ${message}`);
             result.retried++;
           }
         }
@@ -142,7 +147,7 @@ export class OutboxService implements OnModuleInit, OnModuleDestroy {
   private async withLatestThread(payload: Record<string, unknown>): Promise<Record<string, unknown>> {
     const task = payload.task as { id?: string; slackThreadTs?: string | null } | undefined;
     if (!task?.id || task.slackThreadTs) return payload;
-    const current = await this.prisma.task.findUnique({ where: { id: task.id }, select: { slackThreadTs: true } });
+    const current = await this.db.tasks.findById(task.id, { slackThreadTs: 1 }).lean();
     return current?.slackThreadTs ? { ...payload, task: { ...task, slackThreadTs: current.slackThreadTs } } : payload;
   }
 

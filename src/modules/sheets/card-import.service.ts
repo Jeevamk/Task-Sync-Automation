@@ -1,6 +1,6 @@
 import { BadRequestException, ForbiddenException, Injectable, Logger, NotFoundException } from '@nestjs/common';
-import { Prisma, TaskStatus } from '@prisma/client';
-import { PrismaService } from '../../prisma/prisma.service';
+import { DatabaseService, isDuplicateEvent } from '../../database/database.service';
+import { TaskStatus } from '../../database/schemas';
 import { TrelloClient } from '../trello/trello.client';
 
 /** One row from the sheet's Import tab. */
@@ -38,7 +38,7 @@ export class CardImportService {
   private readonly logger = new Logger(CardImportService.name);
 
   constructor(
-    private readonly prisma: PrismaService,
+    private readonly db: DatabaseService,
     private readonly trello: TrelloClient,
   ) {}
 
@@ -47,13 +47,13 @@ export class CardImportService {
     if (req.rows.length > MAX_ROWS) throw new BadRequestException(`At most ${MAX_ROWS} rows per import`);
 
     // 1. Which project is this sheet for?
-    const project = await this.prisma.project.findFirst({ where: { sheetId: req.sheetId, active: true } });
+    const project = await this.db.projects.findOne({ sheetId: String(req.sheetId), active: true }).lean();
     if (!project) throw new NotFoundException('This sheet is not linked to an active project (check sheetId in config/project.json)');
 
     // 2. Only coordinators may create cards.
     const email = (req.editorEmail ?? '').trim().toLowerCase();
     const editor = email
-      ? await this.prisma.teamMember.findFirst({ where: { email: { equals: email, mode: 'insensitive' } } })
+      ? await this.db.teamMembers.findOne({ email }).collation({ locale: 'en', strength: 2 }).lean() // ignores upper/lower case
       : null;
     if (!editor) throw new ForbiddenException(`${email || 'Your Google account'} is not in the team list`);
     if (editor.role !== 'COORDINATOR') throw new ForbiddenException('Only a coordinator can create cards from the sheet');
@@ -62,7 +62,7 @@ export class CardImportService {
     const [lists, labels, team] = await Promise.all([
       this.trello.getBoardLists(project.trelloBoardId),
       this.trello.getBoardLabels(project.trelloBoardId),
-      this.prisma.teamMember.findMany({ where: { active: true } }),
+      this.db.teamMembers.find({ active: true }).lean(),
     ]);
     const openLists = lists.filter((l) => !l.closed);
     const listMap = (project.listMap ?? {}) as Record<string, TaskStatus>;
@@ -99,9 +99,7 @@ export class CardImportService {
 
     // Never create the same row twice.
     const externalId = `import:${sheetId}:${row.key}`;
-    const done = await this.prisma.processedEvent.findUnique({
-      where: { source_externalId: { source: 'SHEET', externalId } },
-    });
+    const done = await this.db.processedEvents.exists({ source: 'SHEET', externalId });
     if (done) return { ...base, ok: true, status: 'already-created' };
 
     const warnings: string[] = [];
@@ -154,8 +152,8 @@ export class CardImportService {
         idMembers: memberId ? [memberId] : undefined,
         idLabels,
       });
-      await this.prisma.processedEvent.create({ data: { source: 'SHEET', externalId } }).catch((err: unknown) => {
-        if (!(err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002')) throw err;
+      await this.db.processedEvents.create({ source: 'SHEET', externalId }).catch((err: unknown) => {
+        if (!isDuplicateEvent(err)) throw err;
       });
       return { ...base, ok: true, status: 'created', cardUrl: card.shortUrl, warnings: warnings.length ? warnings : undefined };
     } catch (err) {

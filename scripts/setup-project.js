@@ -6,7 +6,8 @@
  */
 const fs = require('fs');
 const path = require('path');
-const { PrismaClient } = require('@prisma/client');
+const { randomUUID } = require('crypto');
+const mongoose = require('mongoose');
 
 const configPath = path.resolve(process.argv[2] || 'config/project.json');
 const env = (name) => {
@@ -28,9 +29,22 @@ async function trello(pathname, params = {}) {
 async function main() {
   if (!fs.existsSync(configPath)) throw new Error(`Config not found: ${configPath}`);
   const cfg = JSON.parse(fs.readFileSync(configPath, 'utf8'));
-  const prisma = new PrismaClient();
+
+  // Same schemas as the API (compiled by npm run start:dev or npm run build)
+  const compiled = path.resolve('dist/database/schemas.js');
+  if (!fs.existsSync(compiled)) throw new Error('dist/ not found. Start the API first: npm run start:dev');
+  for (const { name, schema } of require(compiled).MODELS) mongoose.model(name, schema);
+  const { Project, TeamMember } = mongoose.models;
+  const upsert = (Model, where, data) =>
+    Model.findOneAndUpdate(
+      where,
+      { $set: data, $setOnInsert: { _id: randomUUID() } },
+      { upsert: true, new: true, runValidators: true },
+    ).lean();
 
   try {
+    await mongoose.connect(env('MONGODB_URI'), { serverSelectionTimeoutMS: 5000 });
+
     // 1. Board: accepts the full ID or the short code from the board address
     const board = await trello(`/boards/${cfg.project.trelloBoard}`, { fields: 'id,name' });
     console.log(`✔ Trello board: ${board.name} (${board.id})`);
@@ -49,31 +63,27 @@ async function main() {
     for (const m of cfg.team) {
       if (!['DEV', 'QA', 'COORDINATOR'].includes(m.role)) throw new Error(`Role for ${m.name} must be DEV, QA or COORDINATOR`);
       const data = { name: m.name, trelloMemberId: m.trelloMemberId || null, slackUserId: m.slackUserId || null, role: m.role, active: true };
-      await prisma.teamMember.upsert({ where: { email: m.email }, create: { email: m.email, ...data }, update: data });
+      await upsert(TeamMember, { email: m.email }, data);
     }
     console.log(`✔ Team saved: ${cfg.team.map((m) => `${m.name} (${m.role})`).join(', ')}`);
 
     // 4. Project
-    const coordinator = cfg.coordinatorEmail ? await prisma.teamMember.findUnique({ where: { email: cfg.coordinatorEmail } }) : null;
+    const coordinator = cfg.coordinatorEmail ? await TeamMember.findOne({ email: cfg.coordinatorEmail }).lean() : null;
     const projectData = {
       name: cfg.project.name,
       listMap,
       sheetId: cfg.project.sheetId,
       slackChannelId: cfg.project.slackChannelId,
-      coordinatorId: coordinator ? coordinator.id : null,
+      coordinatorId: coordinator ? coordinator._id : null,
       settings: cfg.project.settings || {},
       active: true,
     };
-    const project = await prisma.project.upsert({
-      where: { trelloBoardId: board.id },
-      create: { trelloBoardId: board.id, ...projectData },
-      update: projectData,
-    });
-    console.log(`✔ Project saved: ${project.name} (id ${project.id})`);
+    const project = await upsert(Project, { trelloBoardId: board.id }, projectData);
+    console.log(`✔ Project saved: ${project.name} (id ${project._id})`);
 
     // 5. Import existing cards through the running API (same rules as live changes)
     const apiBase = `http://localhost:${process.env.PORT || 3000}`;
-    const res = await fetch(`${apiBase}/internal/projects/${project.id}/import`, {
+    const res = await fetch(`${apiBase}/internal/projects/${project._id}/import`, {
       method: 'POST',
       headers: { 'X-Api-Key': env('INTERNAL_API_KEY') },
     });
@@ -86,7 +96,7 @@ async function main() {
     }
     console.log('\nNext: npm run trello:webhook -- register');
   } finally {
-    await prisma.$disconnect();
+    await mongoose.disconnect();
   }
 }
 

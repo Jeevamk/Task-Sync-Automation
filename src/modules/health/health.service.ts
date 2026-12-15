@@ -1,6 +1,6 @@
 import { Injectable } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { PrismaService } from '../../prisma/prisma.service';
+import { DatabaseService } from '../../database/database.service';
 
 export type CheckResult = { status: 'up' | 'down'; error?: string };
 
@@ -14,15 +14,13 @@ export interface HealthReport {
 @Injectable()
 export class HealthService {
   constructor(
-    private readonly prisma: PrismaService,
+    private readonly db: DatabaseService,
     private readonly config: ConfigService,
   ) {}
 
   async check(): Promise<HealthReport> {
     const [database, n8n] = await Promise.all([
-      this.run(async () => {
-        await this.prisma.$queryRaw`SELECT 1`;
-      }),
+      this.run(() => this.db.ping()),
       this.run(async () => {
         const base = this.config.getOrThrow<string>('N8N_BASE_URL').replace(/\/$/, '');
         const res = await fetch(`${base}/healthz`, { signal: AbortSignal.timeout(5000) });
@@ -33,10 +31,7 @@ export class HealthService {
     // How many events are waiting / sent / failed (useful while testing)
     let outbox: Record<string, number> | undefined;
     if (database.status === 'up') {
-      const groups = await this.prisma.outboxEvent.groupBy({ by: ['status'], _count: { _all: true } });
-      outbox = Object.fromEntries(
-        groups.map((g: { status: string; _count: { _all: number } }) => [g.status, g._count._all]),
-      );
+      outbox = await this.db.outboxCounts();
     }
 
     const allUp = database.status === 'up' && n8n.status === 'up';
