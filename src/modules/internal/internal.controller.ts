@@ -4,6 +4,7 @@ import { DatabaseService } from '../../database/database.service';
 import { FlushResult, OutboxService } from '../outbox/outbox.service';
 import { TasksService } from '../tasks/tasks.service';
 import { TrelloClient } from '../trello/trello.client';
+import { ProjectSummary, SummaryService } from './summary.service';
 
 /** For n8n, Vercel Cron and the setup script only (X-Api-Key or Bearer CRON_SECRET). */
 @Controller('internal')
@@ -14,6 +15,7 @@ export class InternalController {
     private readonly outbox: OutboxService,
     private readonly tasks: TasksService,
     private readonly trello: TrelloClient,
+    private readonly summary: SummaryService,
   ) {}
 
   /** Import every open card of the project's board. Safe to run again: known cards are skipped. */
@@ -72,6 +74,12 @@ export class InternalController {
     if (row) await this.db.tasks.updateOne({ _id: id }, { $set: { sheetRow: row } });
     const updated = await this.db.tasks.findById(id).orFail().lean();
     return { ok: true, slackThreadTs: updated.slackThreadTs, sheetRow: updated.sheetRow };
+  }
+
+  /** Facts for the daily summary, one entry per active project (n8n WF2). */
+  @Get('summary/daily')
+  dailySummary(): Promise<ProjectSummary[]> {
+    return this.summary.daily();
   }
 
   /** Vercel Cron calls GET; you can call POST by hand. */
