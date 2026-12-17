@@ -1,146 +1,162 @@
-# Task Sync Automation — Backend (Step 1: Project setup)
+# Task Sync Automation
 
-NestJS backend that keeps Trello, Google Sheets and Slack in step.
-This is the **Step 1 starter**: project structure, database schema, local services (MongoDB, n8n) and a health check.
+Keeps **Trello, Google Sheets and Slack** in sync, so a team updates a task once and everyone sees it.
 
-When Step 1 is done, `http://localhost:3000/health` shows both services as `up`.
+Move a card in Trello, and the tracking sheet is updated and a message appears in the task's Slack thread. Every evening, a second workflow posts an AI-written summary of the day.
 
----
+**Built with:** NestJS · TypeScript · MongoDB · n8n · Google Gemini
 
-## Part A — Install the tools (once)
+> A personal project. The n8n workflows are described below, but their exports are not in this repository because they contain account-specific settings.
 
-| Tool | Version | Check with |
+## How it works
+
+```mermaid
+flowchart LR
+    T[Trello] -->|signed webhook| B[NestJS API]
+    B -->|one transaction| D[(MongoDB<br/>task + history + outbox)]
+    D -->|outbox sender| N[n8n]
+    N --> G[Google Sheets]
+    N --> S[Slack]
+    N -->|Slack thread ID| B
+```
+
+1. Trello calls the API when a card changes, and the API verifies the signature.
+2. The task, its history and an outbox event are saved in one MongoDB transaction.
+3. The outbox sends the event to n8n in a signed request, and retries if that fails.
+4. n8n updates the sheet, adds a history row and posts to Slack.
+5. n8n sends the Slack thread ID back, so later updates go into the same thread.
+
+The backend owns the rules and the data. n8n owns the integrations, so a new one can be added without changing the backend.
+
+## Features
+
+- Syncs card moves, assignments, due dates, titles, descriptions, comments and archiving
+- Keeps a full history of who changed what, and when
+- Flags moves that break the team's workflow rules, and counts reopened tasks
+- Creates Trello cards in bulk from a Google Sheet (coordinators only)
+- Finds completed, stuck and overdue tasks for the daily summary
+
+## Handling failures
+
+| What can go wrong | What happens |
+| --- | --- |
+| Trello sends the same event twice | A unique index on the event ID rejects the second one |
+| Someone sends a fake webhook | The signature does not match, so the API returns 401 |
+| n8n is down | The event stays in the outbox and is sent up to 8 times, with a longer wait each time |
+| Every attempt fails | The event is marked as failed and the error is stored |
+| The AI model is unavailable | The backend's plain report is posted instead |
+
+**Known limits**
+
+- Delivery is at-least-once, so a retry can occasionally repeat a Slack message or history row.
+- Failed events have to be requeued by hand.
+- Editing a row in the sheet does not update Trello. Trello is the source of truth.
+
+## n8n workflows
+
+**Event delivery** runs for each task change:
+
+`Webhook → Verify signature → Prepare → Update Tasks sheet → Append History → Post to Slack → Save thread to backend`
+
+**Daily AI summary** runs at 6 PM:
+
+`Schedule → Get task facts → Write summary (Gemini) → Post to Slack`
+
+The backend works out the numbers and the AI only puts them into words.
+
+## API
+
+| Endpoint | Used by | Protected by |
 | --- | --- | --- |
-| Node.js | 22 LTS | `node -v` |
-| Docker Desktop (includes Docker Compose) | latest | `docker compose version` |
-| Git | any | `git --version` |
-| VS Code (recommended) | any | — |
-| ngrok (needed from Step 2) | latest | `ngrok version` |
+| `POST /webhooks/trello` | Trello | HMAC-SHA1 signature |
+| `POST /webhooks/sheets/import` | Google Apps Script | `X-Sync-Secret` header |
+| `PATCH /internal/tasks/:id/delivery` | n8n | `X-Api-Key` header |
+| `GET /internal/summary/daily` | n8n | `X-Api-Key` header |
+| `GET /health` | Monitoring | Public |
 
-Windows users: install Docker Desktop with the **WSL 2** option.
+## How to open and run it
 
----
+### What you need
 
-## Part B — Create the test tools (once)
+- Node.js 24 or later (the backend runs on 22, but recent n8n versions need 24)
+- A MongoDB replica set. MongoDB Atlas works; a standalone server does not, because the app uses transactions
+- [ngrok](https://ngrok.com), so that Trello can reach your computer
+- A Trello board with five lists, a Google Sheet and a Slack app
 
-Use a **test** board, sheet and channel, not a real project.
+### First-time setup
 
-### B1. Trello board
-
-1. Create a board named **Task Sync – Test**.
-2. Create exactly these 5 lists, in this order: `To Do`, `Assigned`, `In Progress`, `Ready for Testing`, `Completed`.
-3. Add 3–4 sample cards in **To Do**.
-4. Get your API credentials:
-   - Open the Trello Power-Up admin page (`trello.com/power-ups/admin`) and create a new Power-Up/integration for your workspace.
-   - Copy the **API key** → `TRELLO_API_KEY`
-   - Copy the **Secret** → `TRELLO_APP_SECRET` (used to verify webhooks)
-   - Click the link to generate a **Token** and allow read/write access → `TRELLO_TOKEN`
-
-### B2. Google Sheet
-
-1. Create a sheet named **Task Sync – Test Tracker**.
-2. Create 5 tabs: `Tasks`, `History`, `Team`, `Settings`, `Errors`.
-3. In **Tasks**, row 1, add these headers:
-   `Task ID | Title | Status | Assignee | Progress Notes | Blocker | Due Date | Started At | Ready for Testing At | Completed At | Reopen Count | Cycle Time (days) | Trello URL | Last Updated | Last Updated By`
-4. In **History**, row 1: `Timestamp | Task ID | Field | Old Value | New Value | Changed By | Source`
-5. In **Team**, row 1: `Name | Email | Trello Username | Slack User ID | Role`, then add yourself and 1–2 teammates.
-6. Copy the sheet ID from the URL (`docs.google.com/spreadsheets/d/<THIS PART>/edit`) and keep it for Step 2.
-
-### B3. Slack app
-
-1. Create a test channel, e.g. `#proj-test`.
-2. Go to `api.slack.com/apps` → **Create New App** → **From scratch** → name it **Task Sync**, pick your workspace.
-3. **OAuth & Permissions** → **Bot Token Scopes**, add:
-   `chat:write`, `chat:write.public`, `commands`, `users:read`, `users:read.email`, `im:write`
-4. Click **Install to Workspace** and copy the **Bot User OAuth Token** (`xoxb-…`) → `SLACK_BOT_TOKEN`
-5. **Basic Information** → copy the **Signing Secret** → `SLACK_SIGNING_SECRET`
-6. In Slack, open `#proj-test` and type `/invite @Task Sync`.
-
-(The `/task` command and buttons are added in Step 5 and Phase 2.)
-
----
-
-## Part C — Run the backend
-
-```bash
-# 1. Install packages
+```powershell
 npm install
+npm install -g n8n
+Copy-Item .env.example .env
+```
 
-# 2. Create your env file and fill in the Trello and Slack values from Part B
-cp .env.example .env
+1. Fill in `.env`. Set `PUBLIC_BASE_URL` to your ngrok address.
+2. Create `config/project.json` with the Trello board, its five lists, the sheet, the Slack channel and the team.
 
-# 3. Start MongoDB and n8n
-docker compose up -d
+### Start it
 
-# 4. Start the API (auto-reloads on save; creates the collections and indexes)
+Use three terminals and keep them all open.
+
+**Terminal 1: n8n**
+
+```powershell
+$env:NODE_FUNCTION_ALLOW_BUILTIN = "crypto"
+n8n start
+```
+
+The "Verify signature" step needs the `crypto` setting.
+
+**Terminal 2: backend**
+
+```powershell
 npm run start:dev
+```
 
-# 5. In a second terminal: save the project and team from config/project.json, import the cards
+**Terminal 3: ngrok**
+
+```powershell
+ngrok http --url=<your-ngrok-domain> 3000
+```
+
+The first time only, save the project and register the Trello webhook from a fourth terminal, while the other three are running:
+
+```powershell
 npm run setup:project
+npm run trello:webhook -- register
 ```
 
-Open `http://localhost:3000/health`. You should see:
+### Open it
 
-```json
-{
-  "status": "ok",
-  "checks": {
-    "database": { "status": "up" },
-    "n8n": { "status": "up" }
-  },
-  "time": "..."
-}
-```
+| Address | What you see |
+| --- | --- |
+| `http://localhost:3000/health` | `"status": "ok"` when MongoDB and n8n both respond |
+| `http://localhost:5678` | The n8n editor, with the workflows and their past runs |
 
-Then open n8n at `http://localhost:5678`, create the owner account, and add three **Credentials**:
+To try it, move a card on the Trello board. The sheet row changes and a message appears in Slack.
 
-- **Trello API** — API key + token from B1
-- **Google Sheets** — sign in with the Google account that owns the test sheet
-- **Slack** — bot token from B3
-
-Useful extra commands:
-
-```bash
-# Browse the database: open this address in MongoDB Compass
-#   mongodb://localhost:27018/tasksync?directConnection=true
-docker compose logs -f n8n   # see n8n logs
-docker compose down          # stop the services (data is kept)
-```
-
----
-
-## Step 1 checklist
-
-- [ ] `node -v` shows 22.x and `docker compose version` works
-- [ ] Trello test board has the 5 lists and sample cards
-- [ ] Google Sheet has the 5 tabs with headers
-- [ ] Slack app installed and invited to `#proj-test`
-- [ ] `.env` filled with Trello and Slack values
-- [ ] `GET /health` returns `"status": "ok"`
-- [ ] n8n opens and has Trello, Google Sheets and Slack credentials
-
----
+`docker-compose.yml` can run MongoDB and n8n instead, with `docker compose up -d`.
 
 ## Project structure
 
 ```text
-task-sync-backend/
-├── src/
-│   ├── main.ts               # API process
-│   ├── app.module.ts
-│   ├── config/               # env validation (app refuses to start if a value is missing)
-│   ├── database/             # MongoDB schemas (7 collections) and DatabaseService
-│   └── modules/              # health, tasks, webhooks, sheets, outbox, trello, internal
-├── docker-compose.yml        # MongoDB and n8n for local development
-├── Dockerfile                # production image
-└── .env.example
+src/
+├── config/        # checks the settings at startup
+├── database/      # MongoDB schemas, indexes and transactions
+├── common/        # API key guards and background work
+└── modules/
+    ├── webhooks/  # receives and verifies Trello events
+    ├── tasks/     # the single place where a task changes
+    ├── outbox/    # sends events to n8n, with retries
+    ├── sheets/    # creates Trello cards from a sheet
+    ├── internal/  # endpoints for n8n, and the daily summary
+    ├── trello/    # Trello API client
+    └── health/    # health check
+scripts/           # project setup and webhook registration
 ```
 
-## Troubleshooting
+## What I would add next
 
-| Problem | Fix |
-| --- | --- |
-| `database: down` | Is Docker running? Run `docker compose ps`. Check `MONGODB_URI` matches the compose file. |
-| `n8n: down` | n8n takes ~30 s on first start. Check `docker compose logs n8n`. |
-| "MongoDB is running standalone" | The app needs transactions, so MongoDB must be a replica set. Use the one in `docker-compose.yml` (port 27018) or MongoDB Atlas. |
-| App exits with "Config validation error" | A required value in `.env` is missing or wrong; the message names it. |
+- A Slack alert when an n8n workflow fails
+- Duplicate checks inside n8n, using the event ID
+- A job that resends failed events when the error was temporary
